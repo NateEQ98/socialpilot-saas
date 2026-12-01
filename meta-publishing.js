@@ -24,7 +24,13 @@
   check.className = 'spv-refresh';
   check.textContent = 'Check publishing access';
   check.hidden = true;
-  panel.append(heading, status, connect, disconnect, check);
+  const library = document.createElement('a');
+  library.href = '#av-library';
+  library.textContent = 'Open Media Library to publish a Reel';
+
+  library.style.marginTop = '12px';
+  library.hidden = true;
+  panel.append(heading, status, connect, disconnect, check, library);
   anchor.after(panel);
 
   async function call(session, action, fields = {}) {
@@ -43,7 +49,7 @@
   }
 
   function show(result, message) {
-    disconnect.hidden = check.hidden = !result.connected;
+    disconnect.hidden = check.hidden = library.hidden = !result.connected;
     connect.textContent = result.connected ? 'Reconnect Facebook & Instagram' : 'Connect Facebook & Instagram';
     const destinations = (result.pages || []).map(page => page.instagram
       ? page.name + ' and @' + page.instagram

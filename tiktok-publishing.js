@@ -4,22 +4,25 @@
   const connect = document.getElementById('avTikTokConnect');
   const disconnect = document.getElementById('avTikTokDisconnect');
   const status = document.getElementById('avTikTokStatus');
-  if (!connect || !disconnect || !status) return;
+  if (!connect || !disconnect || !status || typeof authClient === 'undefined' || !authClient) return;
 
   async function call(action, payload = {}) {
     const config = window.SOCIALPILOT_SUPABASE;
-    const session = await authClient?.auth.getSession();
-    if (!session?.data.session) throw new Error('Sign in to Ariavora to connect TikTok.');
+    const { data: { session } } = await authClient.auth.getSession();
+    if (!session) throw new Error('Sign in to Ariavora to connect TikTok.');
+    const owner = session.user.id;
     const response = await fetch(config.url + '/functions/v1/tiktok-publishing', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         apikey: config.publishableKey,
-        Authorization: 'Bearer ' + session.data.session.access_token,
+        Authorization: 'Bearer ' + session.access_token,
       },
       body: JSON.stringify({ action, ...payload }),
     });
     const result = await response.json().catch(() => ({}));
+    const { data: current } = await authClient.auth.getSession();
+    if (current.session?.user.id !== owner) throw new Error('Your Ariavora session changed. Please try again.');
     if (!response.ok) throw new Error(result.error || 'TikTok is temporarily unavailable.');
     return result;
   }
@@ -152,26 +155,74 @@
     preview.load();
   });
 
+  const panel = status.closest('details');
+  let refreshing = false;
+  let refreshPending = false;
+  let sessionOwner;
+  let revision = 0;
+
+  // Never leave another account's publishing controls visible after sign-out
+  // or an account switch, including while a previous status request is pending.
+  function resetConnection(message) {
+    show({ connected: false, linked: false });
+    status.textContent = message;
+    if (dialog.open) dialog.close();
+  }
+
   async function initialize() {
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    refreshing = true;
+    const thisRevision = revision;
     try {
+      const { data: { session } } = await authClient.auth.getSession();
+      if (thisRevision !== revision) return;
+      if (!session) {
+        resetConnection('Sign in to Ariavora to connect TikTok.');
+        return;
+      }
       const saved = sessionStorage.getItem('ariavora-tiktok-return');
       sessionStorage.removeItem('ariavora-tiktok-return');
-      const result = saved ? JSON.parse(saved) : null;
-      if (result) status.closest('details').open = true;
+      let result = null;
+      if (saved) {
+        try { result = JSON.parse(saved); } catch { /* Ignore malformed callback data. */ }
+      }
+      if (result && panel) panel.open = true;
       if (result && !result.cancelled) await call('complete', result);
-      show(await call('status'));
+      const connection = await call('status');
+      if (thisRevision !== revision) return;
+      show(connection);
       if (result?.cancelled) status.textContent = 'TikTok authorization was cancelled or expired.';
     } catch (error) {
-      status.textContent = error.message;
+      if (thisRevision === revision) {
+        resetConnection(error.message || 'Could not check TikTok connection.');
+      }
+    } finally {
+      refreshing = false;
+      if (refreshPending) {
+        refreshPending = false;
+        void initialize();
+      }
     }
   }
 
-  let opened = false;
   function check() {
-    if (location.hash !== '#ai-video-studio' || opened) return;
-    opened = true;
-    void initialize();
+    if (location.hash === '#ai-video-studio' || panel?.open) void initialize();
   }
+  panel?.addEventListener('toggle', () => {
+    if (panel.open) void initialize();
+  });
   window.addEventListener('hashchange', check);
+  authClient.auth.onAuthStateChange((_event, session) => {
+    const owner = session?.user.id || null;
+    if (sessionOwner === owner) return;
+    sessionOwner = owner;
+    revision += 1;
+    resetConnection(owner ? 'Checking TikTok connection…' : 'Sign in to Ariavora to connect TikTok.');
+    // Supabase auth callbacks must not await more auth operations.
+    if (owner) setTimeout(check, 0);
+  });
   check();
 })();

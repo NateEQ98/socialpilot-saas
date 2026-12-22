@@ -2,13 +2,14 @@
 'use strict';
 const root=document.getElementById('ai-video-studio');if(!root)return;
 const $=id=>document.getElementById(id),form=$('spvForm'),field=$('spvPrompt'),button=$('spvGenerate'),msg=$('spvStatus'),list=$('spvJobs'),player=$('spvPlayer');
-let selected='9:16',busy=false,recent=[],polling=false;
+let selected='9:16',busy=false,recent=[],polling=false,sessionOwner,sessionRevision=0,studioOpened=false;
 function tell(text,error){msg.textContent=text;msg.classList.toggle('spv-error',!!error);}
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
 async function call(action,payload={}){
  const client=typeof authClient!=='undefined'?authClient:null;
  const config=window.SOCIALPILOT_SUPABASE||{};
  if(!client)throw new Error('Authentication is loading. Please refresh and sign in.');
+ const revision=sessionRevision;
  const {data:{session}}=await client.auth.getSession();
  if(!session)throw new Error('Sign in to use AI Video Studio.');
  if(!config.url||!config.publishableKey)throw new Error('The website backend is not configured.');
@@ -16,6 +17,8 @@ async function call(action,payload={}){
  method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+session.access_token,'apikey':config.publishableKey},body:JSON.stringify({action,...payload})
  });
  const data=await res.json().catch(()=>({}));
+ const {data:current}=await client.auth.getSession();
+ if(revision!==sessionRevision||current.session?.user.id!==session.user.id)throw new Error('Your Ariavora session changed. Please try again.');
  if(!res.ok)throw new Error(data.error||'The video service is temporarily unavailable.');
  return data;
 }
@@ -63,7 +66,7 @@ function render(items){
  list.append(card);
  }
 }
-async function reload(silent=false){try{const data=await call('list');render(Array.isArray(data.jobs)?data.jobs:[]);if(!silent)tell('Projects updated.');}catch(error){if(!silent)tell(error.message,true);}}
+async function reload(silent=false){const revision=sessionRevision;try{const data=await call('list');if(revision!==sessionRevision)return;render(Array.isArray(data.jobs)?data.jobs:[]);if(!silent)tell('Projects updated.');}catch(error){if(!silent&&revision===sessionRevision)tell(error.message,true);}}
 async function checkJob(id){try{const result=await call('status',{id});
  if(result.status==='completed'&&result.video_url){view(result.video_url);tell('Your AI video is ready.');}
  else if(result.status==='failed'){tell(result.error||'This generation failed.',true);}
@@ -82,7 +85,24 @@ form.addEventListener('submit',async event=>{
  finally{busy=false;button.disabled=false;button.textContent='✦ Generate my AI video';}
 });
 $('spvRefresh').addEventListener('click',()=>reload());
-if('IntersectionObserver' in window){const ob=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){reload(true);ob.disconnect();}},{rootMargin:'100px'});ob.observe(root);}
+function openStudio(){studioOpened=true;void reload(true);}
+if('IntersectionObserver' in window){const ob=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){openStudio();ob.disconnect();}},{rootMargin:'100px'});ob.observe(root);}
+else if(location.hash==='#ai-video-studio')openStudio();
+window.addEventListener('hashchange',()=>{if(location.hash==='#ai-video-studio')openStudio();});
+if(typeof authClient!=='undefined'&&authClient){
+ authClient.auth.onAuthStateChange((_event,session)=>{
+   const owner=session?.user.id||null;
+   if(owner===sessionOwner)return;
+   const wasSignedIn=Boolean(sessionOwner);
+   sessionOwner=owner;sessionRevision++;
+   recent=[];list.replaceChildren(node('p',owner?'Loading your video projects…':'Sign in to see your videos.','spv-empty'));
+   if(!owner||wasSignedIn){player.pause();player.removeAttribute('src');player.load();player.classList.remove('spv-playing');$('spvPlaceholder').hidden=false;}
+   // Clear a private draft only when leaving an existing account.
+   if(wasSignedIn){field.value='';$('spvCount').textContent='0/1200';}
+   tell(owner?'':'Sign in to use AI Video Studio.');
+   if(owner&&(studioOpened||location.hash==='#ai-video-studio'))setTimeout(()=>reload(true),0);
+ });
+}
 setInterval(async()=>{if(document.hidden||busy||polling)return;const pending=recent.filter(x=>x.status==='submitted').slice(0,3);if(!pending.length)return;
  polling=true;
  try{for(const j of pending){try{const result=await call('status',{id:j.id});if(result.status==='completed')tell('Your AI video is ready. Open it from your projects.');else if(result.status==='failed')tell('A video generation failed. Check your projects.',true);}catch{}}

@@ -61,26 +61,52 @@
 
   let active = false;
   let refreshPending = false;
+  let owner;
+  let revision = 0;
+  let returned;
+  try {
+    const saved = sessionStorage.getItem('ariavora-meta-return');
+    sessionStorage.removeItem('ariavora-meta-return');
+    if (saved) returned = JSON.parse(saved);
+  } catch {
+    // A blocked or invalid storage entry cannot complete authorization.
+  }
+  if (returned) panel.open = true;
+
+  function syncButtons() {
+    connect.disabled = disconnect.disabled = check.disabled = active || !owner;
+  }
+
+  function refresh() {
+    if (!owner) return;
+    if (active) {
+      refreshPending = true;
+      return;
+    }
+    const callback = returned;
+    returned = null;
+    if (callback?.code) void run('complete', { code: callback.code, state: callback.state });
+    else void run('status', {}, callback?.cancelled ? 'Meta authorization was cancelled.' : undefined);
+  }
+
   async function run(action, fields, message) {
     if (active) {
       if (action === 'status') refreshPending = true;
       return;
     }
+    if (!owner) return;
+    const requestOwner = owner;
+    const requestRevision = revision;
+    const isCurrent = () => revision === requestRevision && owner === requestOwner;
     active = true;
-    connect.disabled = disconnect.disabled = check.disabled = true;
+    syncButtons();
     status.textContent = 'Checking the Meta connection…';
     try {
       const { data: { session } } = await authClient.auth.getSession();
-      if (!session) {
-        show({}, 'Sign in to Ariavora to connect Facebook and Instagram.');
-        return;
-      }
+      if (!isCurrent() || session?.user.id !== requestOwner) return;
       const result = await call(session, action, fields);
       const { data: current } = await authClient.auth.getSession();
-      if (current.session?.user.id !== session.user.id) {
-        show({}, 'Your Ariavora session changed. Try again.');
-        return;
-      }
+      if (!isCurrent() || current.session?.user.id !== requestOwner) return;
       if (action === 'start') {
         sessionStorage.setItem('ariavora-meta-state', result.state);
         location.assign(result.url);
@@ -94,13 +120,13 @@
       }).join(' ');
       show(result, report || message);
     } catch (error) {
-      status.textContent = error.message || 'Could not check the Meta connection.';
+      if (isCurrent()) show({}, error.message || 'Could not check the Meta connection.');
     } finally {
       active = false;
-      connect.disabled = disconnect.disabled = check.disabled = false;
-      if (refreshPending && action !== 'start') {
+      syncButtons();
+      if (refreshPending) {
         refreshPending = false;
-        if (!disconnect.hidden || action === 'disconnect') void run('status');
+        refresh();
       }
     }
   }
@@ -108,25 +134,20 @@
   connect.addEventListener('click', () => void run('start'));
   disconnect.addEventListener('click', () => void run('disconnect'));
   check.addEventListener('click', () => void run('check'));
+  panel.addEventListener('toggle', () => { if (panel.open) refresh(); });
 
-  let returned;
-  try {
-    const saved = sessionStorage.getItem('ariavora-meta-return');
-    sessionStorage.removeItem('ariavora-meta-return');
-    if (saved) returned = JSON.parse(saved);
-  } catch {
-    // A blocked or invalid storage entry cannot complete authorization.
-  }
-  if (returned) panel.open = true;
-  void (returned?.code
-    ? run('complete', { code: returned.code, state: returned.state })
-    : run('status', {}, returned?.cancelled ? 'Meta authorization was cancelled.' : undefined));
-  authClient.auth.onAuthStateChange(event => {
-    if (event === 'SIGNED_OUT' || event === 'SIGNED_IN') {
-      setTimeout(() => {
-        if (event === 'SIGNED_OUT') show({}, 'Sign in to Ariavora to connect Facebook and Instagram.');
-        else if (!active && !returned) void run('status');
-      }, 0);
-    }
+  show({}, 'Checking the Ariavora session…');
+  syncButtons();
+  authClient.auth.onAuthStateChange((_event, session) => {
+    const next = session?.user.id || null;
+    if (owner === next) return;
+    // An earlier callback belongs to the person who initiated the connection.
+    if (owner !== undefined) returned = null;
+    owner = next;
+    revision++;
+    show({}, owner ? 'Checking the Meta connection…' : 'Sign in to Ariavora to connect Facebook and Instagram.');
+    syncButtons();
+    // Never await an auth operation inside the Supabase auth callback.
+    if (owner) setTimeout(refresh, 0);
   });
 })();

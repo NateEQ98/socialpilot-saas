@@ -44,11 +44,31 @@
 
   let activeVideo;
   let activeUserId;
+  let sessionOwner;
+  let revision = 0;
+  let operation = 0;
   let busy = false;
+  let hasDestinations = false;
 
-  async function call(action, fields = {}) {
+  function syncControls() {
+    publish.disabled = check.disabled = busy || !hasDestinations;
+    close.disabled = targets.disabled = busy;
+  }
+  function clearDraft() {
+    operation++;
+    activeVideo = activeUserId = null;
+    busy = hasDestinations = false;
+    preview.removeAttribute('src');
+    preview.load();
+    form.reset();
+    targets.replaceChildren(new Option('Choose a destination', ''));
+    status.textContent = '';
+    syncControls();
+  }
+
+  async function call(action, fields, token, owner) {
     const { data: { session } } = await authClient.auth.getSession();
-    if (!session || session.user.id !== activeUserId) throw Error('Sign in to Ariavora again.');
+    if (operation !== token || !session || session.user.id !== owner) throw Error('Sign in to Ariavora again.');
     const config = window.SOCIALPILOT_SUPABASE;
     const response = await fetch(new URL('/functions/v1/meta-publishing', config.url), {
       method: 'POST',
@@ -60,39 +80,50 @@
       body: JSON.stringify({ action, ...fields }),
     });
     const result = await response.json().catch(() => null);
+    const { data: current } = await authClient.auth.getSession();
+    if (operation !== token || current.session?.user.id !== owner) throw Error('Your Ariavora session changed.');
     if (!response.ok || !result) throw Error(result?.error || 'Could not reach Meta. Check the Reel status before trying again.');
     return result;
   }
 
-  async function open(video) {
-    if (busy || dialog.open) return;
-    const { data: { session } } = await authClient.auth.getSession();
-    if (busy || dialog.open) return;
-    activeUserId = session?.user.id;
-    activeVideo = video;
-    form.reset();
-    preview.src = video.video_url;
-    targets.replaceChildren(new Option('Choose a destination', ''));
-    status.textContent = 'Loading connected accounts…';
-    publish.disabled = check.disabled = close.disabled = busy = true;
-    dialog.showModal();
+  async function open(video, cardRevision) {
+    if (busy || dialog.open || cardRevision !== revision) return;
+    const token = ++operation;
+    busy = true;
+    syncControls();
     try {
-      const result = await call('status');
+      const { data: { session } } = await authClient.auth.getSession();
+      if (token !== operation || cardRevision !== revision) return;
+      if (!session) return;
+      activeUserId = session.user.id;
+      activeVideo = video;
+      form.reset();
+      preview.src = video.video_url;
+      targets.replaceChildren(new Option('Choose a destination', ''));
+      hasDestinations = false;
+      status.textContent = 'Loading connected accounts…';
+      dialog.showModal();
+      const result = await call('status', {}, token, activeUserId);
+      if (token !== operation || !dialog.open) return;
       for (const page of result.pages || []) {
         targets.add(new Option('Facebook · ' + page.name, 'facebook:' + page.id));
         if (page.instagram) targets.add(new Option('Instagram · @' + page.instagram, 'instagram:' + page.id));
       }
-      status.textContent = result.connected ? 'Choose where to publish this Reel.'
-        : 'Connect Facebook and Instagram in AI Video Studio first.';
+      hasDestinations = Boolean(result.connected && targets.options.length > 1);
+      status.textContent = hasDestinations ? 'Choose where to publish this Reel.'
+        : 'Connect a Facebook Page or professional Instagram account in AI Video Studio first.';
     } catch (error) {
-      status.textContent = error.message;
+      if (token === operation) status.textContent = error.message;
     } finally {
-      publish.disabled = check.disabled = close.disabled = busy = false;
+      if (token === operation) {
+        busy = false;
+        syncControls();
+      }
     }
   }
 
   async function send(action) {
-    if (busy) return;
+    if (busy || !activeVideo || !activeUserId || !dialog.open || !hasDestinations) return;
     if (!targets.value) {
       targets.reportValidity();
       return;
@@ -100,10 +131,14 @@
     const [platform, pageId] = targets.value.split(':');
     const fields = { platform, pageId, videoId: activeVideo.id };
     if (action === 'publish-reel') Object.assign(fields, { caption: caption.value, confirm: consent.checked });
-    busy = publish.disabled = check.disabled = close.disabled = targets.disabled = true;
+    const token = ++operation;
+    const owner = activeUserId;
+    busy = true;
+    syncControls();
     status.textContent = 'Contacting Meta…';
     try {
-      const result = await call(action, fields);
+      const result = await call(action, fields, token, owner);
+      if (token !== operation || !dialog.open) return;
       const messages = {
         new: 'This video has not been submitted to this destination.',
         processing: 'Instagram is processing the video. Use Check Reel status to finish the submission when it is ready.',
@@ -113,14 +148,18 @@
       };
       status.textContent = messages[result.state] || 'Check the destination for the latest status.';
     } catch (error) {
-      status.textContent = error.message;
+      if (token === operation) status.textContent = error.message;
     } finally {
-      busy = publish.disabled = check.disabled = close.disabled = targets.disabled = false;
+      if (token === operation) {
+        busy = false;
+        syncControls();
+      }
     }
   }
 
   form.addEventListener('submit', event => {
     event.preventDefault();
+    if (!consent.checked) return;
     void send('publish-reel');
   });
   check.addEventListener('click', () => void send('reel-status'));
@@ -129,14 +168,26 @@
     if (busy) event.preventDefault();
   });
   dialog.addEventListener('close', () => {
-    preview.removeAttribute('src');
-    preview.load();
+    if (!dialog.open) clearDraft();
   });
 
+  authClient.auth.onAuthStateChange((_event, session) => {
+    const next = session?.user.id || null;
+    if (sessionOwner === next) return;
+    sessionOwner = next;
+    revision++;
+    // Clear private source URLs, captions, targets, and any in-flight result
+    // immediately. A late API response cannot reopen or alter this dialog.
+    clearDraft();
+    if (dialog.open) dialog.close();
+  });
+
+  clearDraft();
   window.addEventListener('av:meta-reel-control', ({ detail: { card, video } }) => {
     if (video.aspect_ratio !== '9:16' || !video.id) return;
+    const cardRevision = revision;
     const control = button('Publish Reel…');
-    control.addEventListener('click', () => void open(video));
+    control.addEventListener('click', () => void open(video, cardRevision));
     card.append(control);
   });
 })();

@@ -6,9 +6,16 @@
   const status = document.getElementById('avTikTokStatus');
   if (!connect || !disconnect || !status || typeof authClient === 'undefined' || !authClient) return;
 
-  async function call(action, payload = {}) {
+  let sessionOwner;
+  let revision = 0;
+  let draftRevision = 0;
+
+  async function call(action, payload = {}, expectedRevision = revision) {
     const config = window.SOCIALPILOT_SUPABASE;
     const { data: { session } } = await authClient.auth.getSession();
+    if (expectedRevision !== revision || (sessionOwner !== undefined && (session?.user.id || null) !== sessionOwner)) {
+      throw new Error('Your Ariavora session changed. Please try again.');
+    }
     if (!session) throw new Error('Sign in to Ariavora to connect TikTok.');
     const owner = session.user.id;
     const response = await fetch(config.url + '/functions/v1/tiktok-publishing', {
@@ -22,7 +29,7 @@
     });
     const result = await response.json().catch(() => ({}));
     const { data: current } = await authClient.auth.getSession();
-    if (current.session?.user.id !== owner) throw new Error('Your Ariavora session changed. Please try again.');
+    if (expectedRevision !== revision || current.session?.user.id !== owner) throw new Error('Your Ariavora session changed. Please try again.');
     if (!response.ok) throw new Error(result.error || 'TikTok is temporarily unavailable.');
     return result;
   }
@@ -40,26 +47,31 @@
   }
 
   connect.addEventListener('click', async () => {
+    const requestRevision = revision;
     connect.disabled = true;
     try {
-      const result = await call('start');
+      const result = await call('start', {}, requestRevision);
+      if (requestRevision !== revision) return;
       sessionStorage.setItem('ariavora-tiktok-state', result.state);
       location.assign(result.url);
     } catch (error) {
+      if (requestRevision !== revision) return;
       status.textContent = error.message;
       connect.disabled = false;
     }
   });
 
   disconnect.addEventListener('click', async () => {
+    const requestRevision = revision;
     disconnect.disabled = true;
     try {
-      await call('disconnect');
+      await call('disconnect', {}, requestRevision);
+      if (requestRevision !== revision) return;
       show({ connected: false, linked: false });
     } catch (error) {
-      status.textContent = error.message;
+      if (requestRevision === revision) status.textContent = error.message;
     } finally {
-      disconnect.disabled = false;
+      if (requestRevision === revision) disconnect.disabled = false;
     }
   });
 
@@ -76,6 +88,7 @@
   window.addEventListener('av:tiktok-controls', event => { event.detail.hidden = !connected; });
   window.addEventListener('av:tiktok-publish', async event => {
     if (!connected || dialog.open) return;
+    const requestRevision = revision, draft = ++draftRevision;
     job = event.detail;
     creator = null;
     publishId = null;
@@ -86,16 +99,15 @@
     publishStatus.textContent = 'Checking your TikTok account…';
     preview.src = job.video_url;
     dialog.showModal();
-    const activeJob = job;
     try {
-      const account = await call('creator');
-      if (job !== activeJob || !dialog.open) return;
+      const account = await call('creator', {}, requestRevision);
+      if (!isDraftCurrent(requestRevision, draft)) return;
       creator = account;
       creatorLabel.textContent = account.nickname + ' (@' + account.username + ')';
       publishStatus.textContent = '';
       submit.disabled = false;
     } catch (error) {
-      publishStatus.textContent = error.message;
+      if (isDraftCurrent(requestRevision, draft)) publishStatus.textContent = error.message;
     }
   });
 
@@ -107,6 +119,7 @@
       return;
     }
     const fields = new FormData(form);
+    const requestRevision = revision, draft = draftRevision;
     busy = true;
     close.disabled = true;
     submit.disabled = true;
@@ -115,24 +128,31 @@
       const result = await call('publish', {
         id: job.id, username: creator.username, caption: fields.get('caption'),
         privacy: fields.get('privacy'), consent: fields.has('consent'),
-      });
+      }, requestRevision);
+      if (!isDraftCurrent(requestRevision, draft)) return;
       publishId = result.publishId;
       checkPost.hidden = false;
       publishStatus.textContent = result.uploaded ? 'Video sent. Check its processing status with TikTok.'
         : 'The transfer could not be confirmed. Check its status before trying again.';
     } catch (error) {
+      if (!isDraftCurrent(requestRevision, draft)) return;
       publishStatus.textContent = error.message;
       submit.disabled = false;
     } finally {
-      busy = false;
-      close.disabled = false;
+      if (isDraftCurrent(requestRevision, draft)) {
+        busy = false;
+        close.disabled = false;
+      }
     }
   });
 
   checkPost.addEventListener('click', async () => {
+    if (!publishId || checkPost.disabled) return;
+    const requestRevision = revision, draft = draftRevision;
     checkPost.disabled = true;
     try {
-      const result = await call('publish-status', { publishId });
+      const result = await call('publish-status', { publishId }, requestRevision);
+      if (!isDraftCurrent(requestRevision, draft)) return;
       const messages = {
         PUBLISH_COMPLETE: 'TikTok confirmed that your private video was published.',
         FAILED: 'TikTok reported that this post failed.',
@@ -141,31 +161,42 @@
       };
       publishStatus.textContent = messages[result.status] || 'TikTok is processing the request.';
     } catch (error) {
-      publishStatus.textContent = error.message;
+      if (isDraftCurrent(requestRevision, draft)) publishStatus.textContent = error.message;
     } finally {
-      checkPost.disabled = false;
+      if (isDraftCurrent(requestRevision, draft)) checkPost.disabled = false;
     }
   });
 
   close.addEventListener('click', () => dialog.close());
   dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
-  dialog.addEventListener('close', () => {
-    job = null;
+  function isDraftCurrent(requestRevision, draft) {
+    return requestRevision === revision && draft === draftRevision && dialog.open;
+  }
+
+  function clearDraft() {
+    draftRevision++;
+    job = creator = publishId = null;
+    busy = false;
+    form.reset();
     preview.removeAttribute('src');
     preview.load();
-  });
+    creatorLabel.textContent = publishStatus.textContent = '';
+    checkPost.hidden = submit.disabled = true;
+    close.disabled = checkPost.disabled = false;
+  }
+
+  dialog.addEventListener('close', () => { if (!dialog.open) clearDraft(); });
 
   const panel = status.closest('details');
   let refreshing = false;
   let refreshPending = false;
-  let sessionOwner;
-  let revision = 0;
-
   // Never leave another account's publishing controls visible after sign-out
   // or an account switch, including while a previous status request is pending.
   function resetConnection(message) {
     show({ connected: false, linked: false });
     status.textContent = message;
+    connect.disabled = disconnect.disabled = false;
+    clearDraft();
     if (dialog.open) dialog.close();
   }
 
@@ -190,8 +221,9 @@
         try { result = JSON.parse(saved); } catch { /* Ignore malformed callback data. */ }
       }
       if (result && panel) panel.open = true;
-      if (result && !result.cancelled) await call('complete', result);
-      const connection = await call('status');
+      if (result && !result.cancelled) await call('complete', result, thisRevision);
+      if (thisRevision !== revision) return;
+      const connection = await call('status', {}, thisRevision);
       if (thisRevision !== revision) return;
       show(connection);
       if (result?.cancelled) status.textContent = 'TikTok authorization was cancelled or expired.';
@@ -209,15 +241,24 @@
   }
 
   function check() {
+    if (!sessionOwner) return;
     if (location.hash === '#ai-video-studio' || panel?.open) void initialize();
   }
   panel?.addEventListener('toggle', () => {
-    if (panel.open) void initialize();
+    if (sessionOwner && panel.open) void initialize();
   });
   window.addEventListener('hashchange', check);
   authClient.auth.onAuthStateChange((_event, session) => {
     const owner = session?.user.id || null;
     if (sessionOwner === owner) return;
+    // An OAuth callback in local storage must not carry over to a different
+    // signed-in user. Preserve it only during initial session hydration.
+    if (sessionOwner !== undefined) {
+      try {
+        sessionStorage.removeItem('ariavora-tiktok-return');
+        sessionStorage.removeItem('ariavora-tiktok-state');
+      } catch {}
+    }
     sessionOwner = owner;
     revision += 1;
     resetConnection(owner ? 'Checking TikTok connection…' : 'Sign in to Ariavora to connect TikTok.');
@@ -226,3 +267,4 @@
   });
   check();
 })();
+
